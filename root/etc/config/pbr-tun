@@ -1,0 +1,69 @@
+# /etc/config/pbr-tun -- Default configuration
+# See: https://github.com/Wind4/pbr-tun for documentation
+
+config globals 'globals'
+	# Service control
+	option enabled '0'
+	option verbosity '2'
+
+	# Mark allocation
+	option mark_mask '0x00ff0000'
+	option mark_offset '2'
+
+	# Routing tables and rules
+	option ipv6_enabled '0'
+	option rt_table_offset '220'
+	option rule_priority '1000'
+
+	# Policy enforcement and safety
+	option strict_enforcement '1'
+	option revert_delay '60'
+
+# ----------------------------------------------------------------
+# Policy examples (disabled by default)
+#
+# Each policy routes matching traffic through a tunnel interface.
+# Interfaces are auto-discovered from policies -- no separate
+# interface sections needed. Marks and routing tables are
+# auto-assigned in first-appearance order.
+#
+# IMPORTANT: Your VPN client must set fwmark (e.g. 0x00010000)
+# to prevent routing loops. See docs/USER-GUIDE.md Section 6.
+# ----------------------------------------------------------------
+
+# Route an entire LAN subnet through a VPN tunnel.
+# src_addr=IP/CIDR → prerouting chain only (LAN traffic).
+#config policy
+#	option name 'LAN subnet to VPN'
+#	option enabled '1'
+#	option interface 'vpn_tokyo'
+#	option src_addr '192.168.1.0/24'
+
+# Route the router's own DNS queries through a VPN tunnel.
+# src_addr=local → output chain only (router-originated traffic).
+#config policy
+#	option name 'Router DNS via VPN'
+#	option enabled '1'
+#	option interface 'vpn_tokyo'
+#	option src_addr 'local'
+#	option dest_port '53'
+#	option proto 'tcp udp'
+
+# Route all HTTPS traffic from LAN (excluding the router itself).
+# src_addr=!local → prerouting chain only.
+#config policy
+#	option name 'LAN HTTPS via VPN'
+#	option enabled '1'
+#	option interface 'vpn_london'
+#	option src_addr '!local'
+#	option dest_port '443'
+#	option proto 'tcp'
+
+# Route all DNS traffic (both LAN and router) through a VPN tunnel.
+# src_addr=(empty) → both prerouting and output chains.
+#config policy
+#	option name 'All DNS via VPN'
+#	option enabled '1'
+#	option interface 'vpn_london'
+#	option dest_port '53'
+#	option proto 'tcp udp'

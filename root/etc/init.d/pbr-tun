@@ -1,0 +1,1611 @@
+#!/bin/sh /etc/rc.common
+
+# ================================================================
+# pbr-tun: Policy-Based Routing for TUN/WireGuard Interfaces
+# ================================================================
+#
+# Routes LAN and router-originated traffic through specified tunnel
+# interfaces based on IP address, port, and fwmark rules. Features
+# mark-based loop prevention, strict enforcement, and a
+# commit-confirm-revert safety mechanism.
+
+USE_PROCD=1
+START=99
+STOP=01
+
+extra_command "commit"  "Apply config with revert timer (usage: commit [seconds])"
+extra_command "confirm" "Confirm the current configuration"
+extra_command "revert"  "Revert to last confirmed configuration"
+
+# ================================================================
+#  Section 1: Constants
+# ================================================================
+
+readonly PKG_NAME="pbr-tun"
+readonly NFT_TABLE="pbr_tun"
+
+readonly BACKUP_DIR="/usr/share/${PKG_NAME}"
+readonly BACKUP_CONF="${BACKUP_DIR}/backup.conf"
+readonly ROLLBACK_FLAG="${BACKUP_DIR}/rollback.flag"
+
+readonly ACTIVE_STATE="/var/run/${PKG_NAME}.state"
+readonly LOCK_FILE="/var/run/${PKG_NAME}.lock"
+readonly MANAGED_IFACES="/var/run/${PKG_NAME}.ifaces"
+readonly NFT_FILE="/var/run/${PKG_NAME}.nft"
+readonly PRIO_STATE_FILE="/var/run/${PKG_NAME}.prio"
+readonly REVERT_PID_FILE="/var/run/${PKG_NAME}.revert.pid"
+readonly RT_TABLES_TRACK="/var/run/${PKG_NAME}.tables"
+
+# ================================================================
+#  Section 2: Global Configuration (populated by _load_globals)
+# ================================================================
+
+_enabled=0
+_verbosity=2
+
+_mark_mask="0x00ff0000"
+_mark_inv_mask="0xff00ffff"
+_mark_offset=2
+
+_ipv6_enabled=0
+_rt_table_offset=220
+_rule_priority=1000
+
+_revert_delay=60
+_strict_enforcement=1
+
+_iface_count=0
+_iface_list=""
+_policy_count=0
+
+_nft_out_rules=""
+_nft_pre_rules=""
+_nft_sets=""
+
+# Shared return value for _build_addr_nft_expr (avoids subshell)
+_addr_expr=""
+
+# ================================================================
+#  Section 3: Helper / Utility Functions
+# ================================================================
+
+## @description Log a message via syslog, gated by verbosity level.
+## @param $1 Syslog priority: err, warn, info, debug
+## @param $@ Message text
+log_msg() {
+    local level="$1"
+    local v="${_verbosity:-2}"
+    shift
+    case "$level" in
+        err)   [ "$v" -ge 1 ] || return 0 ;;
+        warn)  [ "$v" -ge 1 ] || return 0 ;;
+        info)  [ "$v" -ge 2 ] || return 0 ;;
+        debug) [ "$v" -ge 3 ] || return 0 ;;
+    esac
+    logger -t "$PKG_NAME" -p "$level" "$*"
+}
+
+## @description Verify that all required system binaries exist.
+## @return 0 on success, 1 if any binary is missing.
+_check_binaries() {
+    local bin
+    for bin in nft ip jsonfilter ubus; do
+        command -v "$bin" >/dev/null 2>&1 || {
+            log_msg err "Required binary '$bin' not found"
+            return 1
+        }
+    done
+    return 0
+}
+
+## @description Sanitize a string for use as an nft identifier.
+## @param $1 Raw string
+## @return Sanitized string on stdout
+_sanitize_nft_id() {
+    printf '%s' "$1" | sed 's/[^a-zA-Z0-9_]/_/g'
+}
+
+## @description Convert a hex string to lowercase.
+## @param $1 Hex string
+## @return Lowercase hex string on stdout
+_to_lower_hex() {
+    printf '%s' "$1" | tr 'A-F' 'a-f'
+}
+
+## @description Acquire non-blocking lock for extra_command functions.
+## @return 0 on success, 1 if lock is held.
+_try_lock() {
+    if lock -w 0 "$LOCK_FILE" 2>/dev/null; then
+        return 0
+    fi
+    log_msg warn "Another operation in progress; skipping"
+    return 1
+}
+
+## @description Release the service lock.
+_unlock() {
+    lock -u "$LOCK_FILE"
+}
+
+## @description Kill the background revert timer and its sleep child.
+##   Validates /proc/$pid/comm before killing to mitigate PID reuse risk.
+_cancel_revert_timer() {
+    [ -f "$REVERT_PID_FILE" ] || return 0
+    local pid
+    pid=$(cat "$REVERT_PID_FILE" 2>/dev/null) || return 0
+    [ -n "$pid" ] || return 0
+
+    if [ -d "/proc/$pid" ]; then
+        local comm
+        comm=$(cat "/proc/$pid/comm" 2>/dev/null)
+        case "$comm" in
+            sh|ash|bash|sleep)
+                kill "$pid" 2>/dev/null
+                ;;
+            *)
+                log_msg warn "Revert timer PID $pid is now '$comm', not killing (PID reuse?)"
+                ;;
+        esac
+    fi
+    rm -f "$REVERT_PID_FILE"
+}
+
+## @description Validate a port field: optional '!' prefix, space-separated
+##   port numbers (1-65535) or ranges (lo-hi).
+## @param $1 Port string
+## @return 0 if valid, 1 if invalid.
+_validate_ports() {
+    local ports="$1"
+    [ -n "$ports" ] || return 0
+
+    case "$ports" in
+        "!"*) ports="${ports#!}" ;;
+    esac
+
+    local val lo hi
+    for val in $ports; do
+        case "$val" in
+            *-*)
+                lo="${val%-*}"; hi="${val#*-}"
+                case "$lo" in ''|*[!0-9]*) return 1 ;; esac
+                case "$hi" in ''|*[!0-9]*) return 1 ;; esac
+                [ "$lo" -ge 1 ] 2>/dev/null && [ "$lo" -le 65535 ] 2>/dev/null || return 1
+                [ "$hi" -ge 1 ] 2>/dev/null && [ "$hi" -le 65535 ] 2>/dev/null || return 1
+                [ "$lo" -le "$hi" ] 2>/dev/null || return 1
+                ;;
+            *)
+                case "$val" in ''|*[!0-9]*) return 1 ;; esac
+                [ "$val" -ge 1 ] 2>/dev/null && [ "$val" -le 65535 ] 2>/dev/null || return 1
+                ;;
+        esac
+    done
+    return 0
+}
+
+## @description Validate a match_mark field: optional '!' prefix, HEX_VALUE[/HEX_MASK].
+## @param $1 match_mark string
+## @return 0 if valid, 1 if invalid.
+_validate_match_mark() {
+    local raw="$1"
+    [ -n "$raw" ] || return 0
+
+    case "$raw" in
+        "!"*) raw="${raw#!}" ;;
+    esac
+
+    local value mask
+    case "$raw" in
+        */*)  value="${raw%/*}"; mask="${raw#*/}" ;;
+        *)    value="$raw"; mask="" ;;
+    esac
+
+    case "$value" in
+        0x[0-9a-fA-F]*|0X[0-9a-fA-F]*) ;;
+        *) return 1 ;;
+    esac
+
+    if [ -n "$mask" ]; then
+        case "$mask" in
+            0x[0-9a-fA-F]*|0X[0-9a-fA-F]*) ;;
+            *) return 1 ;;
+        esac
+    fi
+    return 0
+}
+
+## @description Validate the proto field.
+## @param $1 Protocol string
+## @return 0 if valid, 1 if invalid.
+_validate_proto() {
+    case "$1" in
+        auto|tcp|udp|"tcp udp") return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+## @description Validate an address field; reject shell metacharacters.
+## @param $1 Address string
+## @return 0 if valid, 1 if invalid.
+_validate_addr() {
+    local addr="$1"
+    [ -n "$addr" ] || return 0
+
+    case "$addr" in
+        local|"!local") return 0 ;;
+    esac
+
+    # Reject shell injection characters
+    case "$addr" in
+        *\`*|*\$*|*\;*|*\|*|*\&*|*\'*|*\"*|*\\*) return 1 ;;
+    esac
+    return 0
+}
+
+## @description Detect the address family of a single address value.
+##   Handles IPv4, IPv6, IPv4-mapped IPv6 addresses, and special keywords.
+## @param $1 Address string (IP, CIDR, range, or keyword)
+## @return "v4" or "v6" on stdout; empty for unrecognized or keywords.
+_detect_addr_family() {
+    local addr="$1"
+    
+    # Handle special keywords (family-agnostic)
+    case "$addr" in
+        local|"!local") return 0 ;;
+    esac
+    
+    # Remove negation prefix if present
+    case "$addr" in
+        "!"*) addr="${addr#!}" ;;
+    esac
+    
+    # IPv6 detection: contains colon
+    case "$addr" in
+        *:*)
+            # Check for IPv4-mapped IPv6 format (::ffff:x.x.x.x or ::FFFF:x.x.x.x)
+            case "$addr" in
+                *::[fF][fF][fF][fF]:*|*::[Ff][Ff][Ff][Ff]:*)
+                    # Extract IPv4 part after ::ffff: or ::FFFF:
+                    local ipv4_part="${addr##*::[fF][fF][fF][fF]:}"
+                    case "$ipv4_part" in
+                        *.*)
+                            # Contains dot, treat as IPv4-mapped IPv6 (still IPv6)
+                            echo "v6"
+                            return 0
+                            ;;
+                    esac
+                    ;;
+            esac
+            echo "v6"
+            return 0
+            ;;
+    esac
+    
+    # IPv4 detection: contains dot and no colon
+    case "$addr" in
+        *.*)
+            echo "v4"
+            return 0
+            ;;
+    esac
+    
+    # Unrecognized format
+    return 1
+}
+
+## @description Validate address family consistency between src_addr and dest_addr.
+##   Prevents cross-family mixing: src_addr and dest_addr cannot contain
+##   different address families when both are specified.
+## @param $1 Source address string (may be empty or contain keywords)
+## @param $2 Destination address string (may be empty)
+## @return 0 if consistent or allowed, 1 if inconsistent.
+_validate_addr_family_consistency() {
+    local src="$1" dest="$2"
+    local src_has_v4=0 src_has_v6=0 dest_has_v4=0 dest_has_v6=0
+    local val fam
+    
+    # Detect address families in src_addr
+    if [ -n "$src" ] && [ "$src" != "local" ] && [ "$src" != "!local" ]; then
+        # Remove negation prefix for family detection
+        local src_clean="$src"
+        case "$src_clean" in
+            "!"*) src_clean="${src_clean#!}" ;;
+        esac
+        
+        for val in $src_clean; do
+            fam=$(_detect_addr_family "$val") || continue
+            case "$fam" in
+                v4) src_has_v4=1 ;;
+                v6) src_has_v6=1 ;;
+            esac
+        done
+    fi
+    
+    # Detect address families in dest_addr
+    if [ -n "$dest" ]; then
+        # Remove negation prefix for family detection
+        local dest_clean="$dest"
+        case "$dest_clean" in
+            "!"*) dest_clean="${dest_clean#!}" ;;
+        esac
+        
+        for val in $dest_clean; do
+            fam=$(_detect_addr_family "$val") || continue
+            case "$fam" in
+                v4) dest_has_v4=1 ;;
+                v6) dest_has_v6=1 ;;
+            esac
+        done
+    fi
+    
+    # If both src and dest have addresses, check for cross-family mixing
+    # Case 1: src has only IPv4, dest has only IPv6
+    if [ "$src_has_v4" = "1" ] && [ "$src_has_v6" = "0" ] && \
+       [ "$dest_has_v4" = "0" ] && [ "$dest_has_v6" = "1" ]; then
+        return 1
+    fi
+    
+    # Case 2: src has only IPv6, dest has only IPv4
+    if [ "$src_has_v4" = "0" ] && [ "$src_has_v6" = "1" ] && \
+       [ "$dest_has_v4" = "1" ] && [ "$dest_has_v6" = "0" ]; then
+        return 1
+    fi
+    
+    # All other cases are allowed:
+    # - Both empty or keywords (family-agnostic)
+    # - Same family in both
+    # - Mixed families in same field (will be split into separate rules)
+    # - One field empty (matches all families)
+    return 0
+}
+
+## @description Look up a named interface index in the discovered list.
+## @param $1 Interface name
+## @return Index on stdout; returns 1 if not found.
+_get_iface_index() {
+    local target="$1"
+    local i=0 name
+    while [ "$i" -lt "$_iface_count" ]; do
+        eval "name=\$_iface_${i}_name"
+        if [ "$name" = "$target" ]; then
+            echo "$i"
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+## @description Retrieve the fwmark assigned to a named interface.
+## @param $1 Interface name
+## @return Mark string on stdout; returns 1 if not found.
+_get_iface_mark() {
+    local idx
+    idx=$(_get_iface_index "$1") || return 1
+    eval "printf '%s' \"\$_iface_${idx}_mark\""
+}
+
+## @description Format a space-separated port list into nft syntax.
+## @param $1 Port value(s), optional leading '!' for negation
+## @return nft port expression on stdout
+_format_nft_ports() {
+    local ports="$1"
+    local negated=0
+
+    case "$ports" in
+        "!"*) negated=1; ports="${ports#!}" ;;
+    esac
+
+    ports=$(echo "$ports" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/[[:space:]]\{1,\}/ /g')
+
+    local count=0 val
+    for val in $ports; do
+        count=$((count + 1))
+    done
+
+    local formatted
+    if [ "$count" -eq 1 ]; then
+        formatted="$ports"
+    else
+        formatted="{ $(echo "$ports" | sed 's/ /, /g') }"
+    fi
+
+    if [ "$negated" -eq 1 ]; then
+        echo "!= $formatted"
+    else
+        echo "$formatted"
+    fi
+}
+
+## @description Build an nft match expression for a match_mark field.
+## @param $1 match_mark value: VALUE[/MASK] with optional '!' prefix
+## @return nft expression string on stdout
+_build_match_mark_expr() {
+    local raw="$1"
+    local negated=0 value mask op
+
+    [ -n "$raw" ] || return 0
+
+    case "$raw" in
+        "!"*) negated=1; raw="${raw#!}" ;;
+    esac
+
+    if [ "$negated" -eq 1 ]; then op="!="; else op="=="; fi
+
+    case "$raw" in
+        */*)
+            value="${raw%/*}"
+            mask="${raw#*/}"
+            printf 'meta mark & %s %s %s' \
+                "$(_to_lower_hex "$mask")" "$op" "$(_to_lower_hex "$value")"
+            ;;
+        *)
+            printf 'meta mark %s %s' "$op" "$(_to_lower_hex "$raw")"
+            ;;
+    esac
+}
+
+## @description Build nft protocol and port match expression.
+## @param $1 Protocol: "tcp", "udp", "tcp udp", or ""
+## @param $2 Source port(s) or ""
+## @param $3 Destination port(s) or ""
+## @return nft expression string on stdout
+_build_proto_port_expr() {
+    local proto="$1" src_port="$2" dest_port="$3"
+    local result=""
+
+    [ -n "$proto" ] || [ -n "$src_port" ] || [ -n "$dest_port" ] || return 0
+
+    case "$proto" in
+        "tcp udp")
+            result="meta l4proto { tcp, udp }"
+            [ -n "$src_port" ] && \
+                result="$result th sport $(_format_nft_ports "$src_port")"
+            [ -n "$dest_port" ] && \
+                result="$result th dport $(_format_nft_ports "$dest_port")"
+            ;;
+        tcp|udp)
+            if [ -n "$src_port" ] || [ -n "$dest_port" ]; then
+                [ -n "$src_port" ] && \
+                    result="${proto} sport $(_format_nft_ports "$src_port")"
+                [ -n "$dest_port" ] && \
+                    result="${result:+$result }${proto} dport $(_format_nft_ports "$dest_port")"
+            else
+                result="meta l4proto ${proto}"
+            fi
+            ;;
+    esac
+
+    printf '%s' "$result"
+}
+
+## @description Build nft address expression for a set of addresses.
+##   For multiple addresses, creates a named set in _nft_sets.
+##   Result is stored in the global _addr_expr variable (NOT printed)
+##   to avoid subshell issues with _nft_sets modification.
+## @param $1 Policy index
+## @param $2 Field: "src" or "dest"
+## @param $3 Family: "v4" or "v6"
+## @param $4 Space-separated address values
+## @param $5 Negated: "1" or "0"
+_build_addr_nft_expr() {
+    local pidx="$1" field="$2" family="$3" addrs="$4" negated="$5"
+    _addr_expr=""
+
+    [ -n "$addrs" ] || return 0
+
+    local nft_family nft_field
+    case "$family" in
+        v4) nft_family="ip" ;;
+        v6) nft_family="ip6" ;;
+        *)  return 0 ;;
+    esac
+    case "$field" in
+        src)  nft_field="saddr" ;;
+        dest) nft_field="daddr" ;;
+    esac
+
+    local neg_prefix=""
+    [ "$negated" = "1" ] && neg_prefix="!= "
+
+    local count=0 val
+    for val in $addrs; do
+        count=$((count + 1))
+    done
+
+    if [ "$count" -eq 1 ]; then
+        _addr_expr="${nft_family} ${nft_field} ${neg_prefix}${addrs}"
+    else
+        local iface_name
+        eval "iface_name=\$_policy_${pidx}_interface"
+        local iface_san
+        iface_san=$(_sanitize_nft_id "$iface_name")
+
+        local set_name="${iface_san}_p${pidx}_${family}_${field}"
+        [ "$negated" = "1" ] && set_name="${set_name}_neg"
+
+        local set_type
+        case "$family" in
+            v4) set_type="ipv4_addr" ;;
+            v6) set_type="ipv6_addr" ;;
+        esac
+
+        local elements
+        elements=$(echo "$addrs" | sed 's/  */ /g; s/ /, /g')
+
+        _nft_sets="${_nft_sets}
+    set ${set_name} {
+        type ${set_type}
+        flags interval
+        auto-merge
+        elements = { ${elements} }
+    }
+"
+        _addr_expr="${nft_family} ${nft_field} ${neg_prefix}@${set_name}"
+    fi
+}
+
+# ================================================================
+#  Section 4: UCI Configuration Parsing
+# ================================================================
+
+## @description Load and validate global options from the pbr-tun UCI config.
+## @return 0 on success, 1 on validation error.
+_load_globals() {
+    config_load "$PKG_NAME"
+
+    config_get _enabled            globals enabled            0
+    config_get _verbosity          globals verbosity          2
+
+    config_get _mark_mask          globals mark_mask          "0x00ff0000"
+    config_get _mark_offset        globals mark_offset        2
+
+    config_get _ipv6_enabled       globals ipv6_enabled       0
+    config_get _rt_table_offset    globals rt_table_offset    220
+    config_get _rule_priority      globals rule_priority      1000
+
+    config_get _revert_delay       globals revert_delay       60
+    config_get _strict_enforcement globals strict_enforcement 1
+
+    # Validate mark_mask: must be non-zero hex
+    case "$_mark_mask" in
+        0x[0-9a-fA-F]*|0X[0-9a-fA-F]*) ;;
+        *) log_msg err "Invalid mark_mask '$_mark_mask' (must be 0x hex)"; return 1 ;;
+    esac
+
+    _mark_mask=$(_to_lower_hex "$_mark_mask")
+
+    local mask_dec
+    mask_dec=$(printf "%d" "$_mark_mask" 2>/dev/null) || {
+        log_msg err "mark_mask '$_mark_mask' cannot be parsed as integer"; return 1
+    }
+    if [ "$mask_dec" -eq 0 ] 2>/dev/null; then
+        log_msg err "mark_mask must be non-zero"; return 1
+    fi
+
+    # Validate mark_offset: integer >= 2 (slots 0-1 reserved)
+    case "$_mark_offset" in ''|*[!0-9]*) log_msg err "Invalid mark_offset '$_mark_offset'"; return 1 ;; esac
+    if [ "$_mark_offset" -lt 2 ] 2>/dev/null; then
+        log_msg err "mark_offset must be >= 2 (slots 0-1 reserved), got: $_mark_offset"; return 1
+    fi
+
+    # Validate rt_table_offset: integer in [1, 252]
+    case "$_rt_table_offset" in ''|*[!0-9]*) log_msg err "Invalid rt_table_offset '$_rt_table_offset'"; return 1 ;; esac
+    if [ "$_rt_table_offset" -lt 1 ] || [ "$_rt_table_offset" -gt 252 ]; then
+        log_msg err "rt_table_offset must be in [1,252], got: $_rt_table_offset"; return 1
+    fi
+
+    # Validate rule_priority and revert_delay: non-negative integers
+    case "$_rule_priority" in ''|*[!0-9]*) log_msg err "Invalid rule_priority '$_rule_priority'"; return 1 ;; esac
+    case "$_revert_delay" in ''|*[!0-9]*) log_msg err "Invalid revert_delay '$_revert_delay'"; return 1 ;; esac
+
+    # Compute inverse mask for bitwise mark preservation in nft rules
+    _mark_inv_mask=$(printf "0x%08x" $(( ~mask_dec & 0xffffffff )))
+
+    return 0
+}
+
+## @description config_foreach callback: collect one enabled policy.
+## @param $1 UCI section name
+_parse_policy_cb() {
+    local section="$1"
+    local enabled name interface
+    local src_addr dest_addr src_port dest_port proto match_mark
+
+    config_get_bool enabled "$section" enabled 1
+    [ "$enabled" -eq 1 ] || return 0
+
+    config_get name      "$section" name      ""
+    config_get interface "$section" interface ""
+
+    if [ -z "$interface" ]; then
+        log_msg err "Policy '$name' ($section): missing 'interface', skipped"
+        return 0
+    fi
+
+    config_get dest_addr  "$section" dest_addr  ""
+    config_get src_addr   "$section" src_addr   ""
+    config_get dest_port  "$section" dest_port  ""
+    config_get proto      "$section" proto      "auto"
+    config_get src_port   "$section" src_port   ""
+    config_get match_mark "$section" match_mark ""
+
+    if ! _validate_proto "$proto"; then
+        log_msg err "Policy '$name' ($section): invalid proto '$proto', skipped"
+        return 0
+    fi
+    if ! _validate_ports "$src_port"; then
+        log_msg err "Policy '$name' ($section): invalid src_port '$src_port', skipped"
+        return 0
+    fi
+    if ! _validate_ports "$dest_port"; then
+        log_msg err "Policy '$name' ($section): invalid dest_port '$dest_port', skipped"
+        return 0
+    fi
+    if ! _validate_addr "$src_addr"; then
+        log_msg err "Policy '$name' ($section): invalid src_addr '$src_addr', skipped"
+        return 0
+    fi
+    if ! _validate_addr "$dest_addr"; then
+        log_msg err "Policy '$name' ($section): invalid dest_addr '$dest_addr', skipped"
+        return 0
+    fi
+    if ! _validate_addr_family_consistency "$src_addr" "$dest_addr"; then
+        log_msg err "Policy '$name' ($section): cross-family mixing detected (src_addr and dest_addr have different address families), skipped"
+        return 0
+    fi
+    if ! _validate_match_mark "$match_mark"; then
+        log_msg err "Policy '$name' ($section): invalid match_mark '$match_mark', skipped"
+        return 0
+    fi
+
+    local idx="$_policy_count"
+    eval "_policy_${idx}_name=\$name"
+    eval "_policy_${idx}_interface=\$interface"
+    eval "_policy_${idx}_dest_addr=\$dest_addr"
+    eval "_policy_${idx}_src_addr=\$src_addr"
+    eval "_policy_${idx}_dest_port=\$dest_port"
+    eval "_policy_${idx}_proto=\$proto"
+    eval "_policy_${idx}_src_port=\$src_port"
+    eval "_policy_${idx}_match_mark=\$match_mark"
+
+    _policy_count=$((_policy_count + 1))
+    log_msg debug "Loaded policy #${idx}: '$name' -> $interface"
+    return 0
+}
+
+## @description Iterate UCI policy sections and store in indexed globals.
+## @return 0 on success.
+_collect_policies() {
+    _policy_count=0
+    config_foreach _parse_policy_cb policy
+    log_msg info "Collected $_policy_count enabled policies"
+    return 0
+}
+
+# ================================================================
+#  Section 5: Interface Discovery & Resolution
+# ================================================================
+
+## @description Scan policies, deduplicate interfaces, assign marks/tables.
+##   Slots below _mark_offset are reserved (e.g. VPN bypass).
+##   Tunnel interfaces start from slot _mark_offset onward.
+## @return 0 on success, 1 on validation error.
+_discover_interfaces() {
+    local i=0 iface_name idx
+    local mask_dec mark_dec mark mark_step table
+
+    _iface_list=""
+    _iface_count=0
+
+    # mark_offset already validated >= 2 in _load_globals
+    mask_dec=$(printf "%d" "$_mark_mask")
+    # Lowest set bit of mark_mask = one mark slot increment
+    mark_step=$(( mask_dec & (-mask_dec) ))
+
+    while [ "$i" -lt "$_policy_count" ]; do
+        eval "iface_name=\$_policy_${i}_interface"
+
+        case " $_iface_list " in
+            *" $iface_name "*)
+                i=$((i + 1))
+                continue
+                ;;
+        esac
+
+        idx=$_iface_count
+        mark_dec=$(( (idx + _mark_offset) * mark_step ))
+        mark=$(printf "0x%08x" "$mark_dec")
+        table=$((_rt_table_offset + idx))
+
+        if [ "$table" -lt 1 ] || [ "$table" -gt 252 ]; then
+            log_msg err "Table $table for '$iface_name' out of range [1,252]"
+            return 1
+        fi
+
+        if [ "$mark_dec" -gt "$mask_dec" ]; then
+            log_msg err "Mark $mark for '$iface_name' exceeds mark_mask $_mark_mask"
+            return 1
+        fi
+
+        eval "_iface_${idx}_name=\$iface_name"
+        eval "_iface_${idx}_device="
+        eval "_iface_${idx}_gateway="
+        eval "_iface_${idx}_gateway6="
+        eval "_iface_${idx}_mark=$mark"
+        eval "_iface_${idx}_table=$table"
+        eval "_iface_${idx}_up=0"
+
+        _iface_list="${_iface_list:+$_iface_list }$iface_name"
+        _iface_count=$((_iface_count + 1))
+
+        log_msg info "Interface '$iface_name': mark=$mark table=$table"
+        i=$((i + 1))
+    done
+
+    log_msg info "Discovered $_iface_count unique interfaces"
+    return 0
+}
+
+## @description Resolve a single interface's device, gateway, and status via ubus.
+## @param $1 Interface index (0-based)
+## @return 0 on success, 1 if interface not resolvable.
+_resolve_interface() {
+    local idx="$1"
+    local iface_name device gateway gateway6 up_raw status_json
+
+    eval "iface_name=\$_iface_${idx}_name"
+
+    status_json=$(ubus call "network.interface.${iface_name}" status 2>/dev/null)
+    if [ -z "$status_json" ]; then
+        log_msg warn "Interface '$iface_name' not found via ubus"
+        eval "_iface_${idx}_up=0"
+        return 1
+    fi
+
+    up_raw=$(jsonfilter -s "$status_json" -e '@.up' 2>/dev/null)
+
+    # Prefer l3_device over device
+    device=$(jsonfilter -s "$status_json" -e '@.l3_device' 2>/dev/null)
+    [ -n "$device" ] || \
+        device=$(jsonfilter -s "$status_json" -e '@.device' 2>/dev/null)
+
+    gateway=$(jsonfilter -s "$status_json" \
+        -e '@.route[@.target="0.0.0.0"].nexthop' 2>/dev/null)
+
+    if [ "$_ipv6_enabled" = "1" ]; then
+        gateway6=$(jsonfilter -s "$status_json" \
+            -e '@.route[@.target="::"].nexthop' 2>/dev/null)
+    fi
+
+    eval "_iface_${idx}_device=\$device"
+    eval "_iface_${idx}_gateway=\$gateway"
+    eval "_iface_${idx}_gateway6=\$gateway6"
+
+    if [ "$up_raw" = "true" ] && [ -n "$device" ]; then
+        eval "_iface_${idx}_up=1"
+        log_msg debug "'$iface_name': UP dev=$device gw=${gateway:-none}"
+    else
+        eval "_iface_${idx}_up=0"
+        log_msg debug "'$iface_name': DOWN"
+    fi
+    return 0
+}
+
+## @description Resolve all discovered interfaces via ubus.
+_resolve_all_interfaces() {
+    local i=0
+    while [ "$i" -lt "$_iface_count" ]; do
+        _resolve_interface "$i"
+        i=$((i + 1))
+    done
+}
+
+# ================================================================
+#  Section 6: nftables Generation
+# ================================================================
+
+## @description Emit nft rule(s) for a single policy in one address family.
+##   Appends to _nft_pre_rules and/or _nft_out_rules.
+## @param $1  Policy index
+## @param $2  Comment string
+## @param $3  Family: "v4", "v6", or ""
+## @param $4  Source addresses (space-separated) or ""
+## @param $5  Source negated: "1" or "0"
+## @param $6  Dest addresses (space-separated) or ""
+## @param $7  Dest negated: "1" or "0"
+## @param $8  match_mark nft expression or ""
+## @param $9  proto+port nft expression or ""
+## @param $10 Target mark value
+## @param $11 In prerouting chain: "1" or "0"
+## @param $12 In output chain: "1" or "0"
+_emit_policy_rules() {
+    local pidx="$1" comment="$2" family="$3"
+    local src_addrs="$4" src_neg="$5"
+    local dest_addrs="$6" dest_neg="$7"
+    local mm_expr="$8" pp_expr="$9"
+    shift 9
+    local target_mark="$1" in_pre="$2" in_out="$3"
+
+    local src_expr=""
+    if [ -n "$src_addrs" ]; then
+        _build_addr_nft_expr "$pidx" "src" "$family" "$src_addrs" "$src_neg"
+        src_expr="$_addr_expr"
+    fi
+
+    local dest_expr=""
+    if [ -n "$dest_addrs" ]; then
+        _build_addr_nft_expr "$pidx" "dest" "$family" "$dest_addrs" "$dest_neg"
+        dest_expr="$_addr_expr"
+    fi
+
+    # Bitwise mark: preserve bits outside mark_mask (e.g. QoS/SQM)
+    local action="meta mark set meta mark & ${_mark_inv_mask} | ${target_mark} accept"
+
+    # Prerouting rule (includes src filter)
+    if [ "$in_pre" = "1" ]; then
+        local parts=""
+        [ -n "$src_expr" ]  && parts="$src_expr"
+        [ -n "$dest_expr" ] && parts="${parts:+$parts }$dest_expr"
+        [ -n "$mm_expr" ]   && parts="${parts:+$parts }$mm_expr"
+        [ -n "$pp_expr" ]   && parts="${parts:+$parts }$pp_expr"
+
+        _nft_pre_rules="${_nft_pre_rules}
+        ${comment}
+        ${parts:+$parts }${action}"
+    fi
+
+    # Output rule (no src filter -- source is always the router)
+    if [ "$in_out" = "1" ]; then
+        local parts=""
+        [ -n "$dest_expr" ] && parts="$dest_expr"
+        [ -n "$mm_expr" ]   && parts="${parts:+$parts }$mm_expr"
+        [ -n "$pp_expr" ]   && parts="${parts:+$parts }$pp_expr"
+
+        _nft_out_rules="${_nft_out_rules}
+        ${comment}
+        ${parts:+$parts }${action}"
+    fi
+}
+
+## @description Process a single policy and emit nft rule(s).
+##   Determines chain placement from src_addr, classifies addresses
+##   by family, and delegates to _emit_policy_rules.
+## @param $1 Policy index
+_compile_policy_nft() {
+    local pidx="$1"
+    local name interface src_addr dest_addr src_port dest_port proto match_mark
+    local target_mark
+
+    eval "name=\$_policy_${pidx}_name"
+    eval "interface=\$_policy_${pidx}_interface"
+    eval "src_addr=\$_policy_${pidx}_src_addr"
+    eval "dest_addr=\$_policy_${pidx}_dest_addr"
+    eval "src_port=\$_policy_${pidx}_src_port"
+    eval "dest_port=\$_policy_${pidx}_dest_port"
+    eval "proto=\$_policy_${pidx}_proto"
+    eval "match_mark=\$_policy_${pidx}_match_mark"
+
+    target_mark=$(_get_iface_mark "$interface") || {
+        log_msg err "Policy '$name': interface '$interface' mark not found"
+        return 1
+    }
+
+    # Chain placement logic (see DESIGN.md Section 4.2)
+    local in_pre=0 in_out=0
+    local src_filter_addrs="" src_negated=0
+
+    if [ -z "$src_addr" ]; then
+        in_pre=1; in_out=1
+    elif [ "$src_addr" = "local" ]; then
+        in_out=1
+    elif [ "$src_addr" = "!local" ]; then
+        in_pre=1
+    else
+        case "$src_addr" in
+            "!"*)
+                src_negated=1
+                src_filter_addrs="${src_addr#!}"
+                in_pre=1; in_out=1
+                ;;
+            *)
+                src_filter_addrs="$src_addr"
+                in_pre=1
+                ;;
+        esac
+    fi
+
+    if [ "$proto" = "auto" ]; then
+        if [ -n "$src_port" ] || [ -n "$dest_port" ]; then
+            proto="tcp udp"
+        else
+            proto=""
+        fi
+    fi
+
+    local dest_filter_addrs="" dest_negated=0
+    if [ -n "$dest_addr" ]; then
+        case "$dest_addr" in
+            "!"*) dest_negated=1; dest_filter_addrs="${dest_addr#!}" ;;
+            *)    dest_filter_addrs="$dest_addr" ;;
+        esac
+    fi
+
+    local mm_expr=""
+    [ -n "$match_mark" ] && mm_expr=$(_build_match_mark_expr "$match_mark")
+    local pp_expr=""
+    pp_expr=$(_build_proto_port_expr "$proto" "$src_port" "$dest_port")
+
+    local src_v4="" src_v6="" dest_v4="" dest_v6=""
+    local val fam
+
+    for val in $src_filter_addrs; do
+        fam=$(_detect_addr_family "$val")
+        case "$fam" in
+            v4) src_v4="${src_v4:+$src_v4 }$val" ;;
+            v6) [ "$_ipv6_enabled" = "1" ] && src_v6="${src_v6:+$src_v6 }$val" ;;
+        esac
+    done
+
+    for val in $dest_filter_addrs; do
+        fam=$(_detect_addr_family "$val")
+        case "$fam" in
+            v4) dest_v4="${dest_v4:+$dest_v4 }$val" ;;
+            v6) [ "$_ipv6_enabled" = "1" ] && dest_v6="${dest_v6:+$dest_v6 }$val" ;;
+        esac
+    done
+
+    local has_v4=0 has_v6=0
+    { [ -n "$src_v4" ] || [ -n "$dest_v4" ]; } && has_v4=1
+    { [ -n "$src_v6" ] || [ -n "$dest_v6" ]; } && has_v6=1
+
+    # Sanitize policy name to prevent shell injection in heredoc
+    local safe_name
+    safe_name=$(_sanitize_nft_id "$name")
+    local comment="# ${safe_name}"
+
+    if [ "$has_v4" = "1" ]; then
+        _emit_policy_rules "$pidx" "$comment" "v4" \
+            "$src_v4" "$src_negated" "$dest_v4" "$dest_negated" \
+            "$mm_expr" "$pp_expr" "$target_mark" "$in_pre" "$in_out"
+    fi
+
+    if [ "$has_v6" = "1" ]; then
+        _emit_policy_rules "$pidx" "$comment (IPv6)" "v6" \
+            "$src_v6" "$src_negated" "$dest_v6" "$dest_negated" \
+            "$mm_expr" "$pp_expr" "$target_mark" "$in_pre" "$in_out"
+    fi
+
+    # Family-agnostic rule (no addresses specified)
+    if [ "$has_v4" = "0" ] && [ "$has_v6" = "0" ]; then
+        _emit_policy_rules "$pidx" "$comment" "" \
+            "" "0" "" "0" \
+            "$mm_expr" "$pp_expr" "$target_mark" "$in_pre" "$in_out"
+    fi
+}
+
+## @description Generate the complete nft file from policies and interface state.
+## @return 0 on success.
+_generate_nft_file() {
+    local enforce_rules="" iface_name mark mask_hex up
+
+    mask_hex="$_mark_mask"
+    _nft_sets=""
+    _nft_pre_rules=""
+    _nft_out_rules=""
+
+    local i=0
+    while [ "$i" -lt "$_policy_count" ]; do
+        _compile_policy_nft "$i"
+        i=$((i + 1))
+    done
+
+    # Strict enforcement: reject rules for DOWN tunnels
+    enforce_rules=""
+    if [ "$_strict_enforcement" = "1" ]; then
+        i=0
+        while [ "$i" -lt "$_iface_count" ]; do
+            eval "up=\$_iface_${i}_up"
+            eval "mark=\$_iface_${i}_mark"
+            eval "iface_name=\$_iface_${i}_name"
+            if [ "$up" != "1" ]; then
+                enforce_rules="${enforce_rules}
+        # ${iface_name} is DOWN
+        meta mark & ${mask_hex} == ${mark} reject"
+            fi
+            i=$((i + 1))
+        done
+    fi
+
+    cat > "$NFT_FILE" <<NFT_EOF
+# Auto-generated by ${PKG_NAME} -- do not edit manually.
+
+table inet ${NFT_TABLE} {
+${_nft_sets}
+    chain builtin_prerouting {
+        type filter hook prerouting priority mangle - 1; policy accept;
+
+        # Loop prevention: skip already-marked traffic
+        meta mark & ${mask_hex} != 0 accept
+
+        # Skip non-routable: local, broadcast, multicast
+        fib daddr type { local, broadcast, multicast } accept
+
+        jump policy_prerouting
+    }
+
+    chain builtin_output {
+        type route hook output priority mangle - 1; policy accept;
+
+        # Loop prevention: skip already-marked traffic
+        meta mark & ${mask_hex} != 0 accept
+
+        fib daddr type { broadcast, multicast } accept
+
+        # Skip local service responses (SSH, DNS, HTTP, DHCP)
+        tcp sport { 22, 53, 80 } accept
+        udp sport { 53, 67, 68 } accept
+
+        jump policy_output
+    }
+
+    chain policy_prerouting {
+        meta mark & ${mask_hex} != 0 return
+${_nft_pre_rules}
+    }
+
+    chain policy_output {
+        meta mark & ${mask_hex} != 0 return
+${_nft_out_rules}
+    }
+
+    chain strict_enforcement {
+        type filter hook forward priority filter + 1; policy accept;${enforce_rules}
+    }
+}
+NFT_EOF
+
+    log_msg debug "Generated nft file: $NFT_FILE"
+    return 0
+}
+
+## @description Validate the generated nft file without loading it.
+## @return 0 if valid, 1 otherwise.
+_validate_nft() {
+    local nft_err
+    nft_err=$(nft -c -f "$NFT_FILE" 2>&1) || {
+        log_msg err "nft validation failed for $NFT_FILE: $nft_err"
+        return 1
+    }
+    log_msg debug "nft file validated successfully"
+    return 0
+}
+
+## @description Atomically load the generated nft file.
+## @return 0 on success, 1 on failure.
+_load_nft() {
+    nft delete table inet "$NFT_TABLE" 2>/dev/null
+
+    nft -f "$NFT_FILE" || {
+        log_msg err "Failed to load nft file: $NFT_FILE"
+        return 1
+    }
+    log_msg info "nftables rules loaded"
+    return 0
+}
+
+# ================================================================
+#  Section 7: Routing Management
+# ================================================================
+
+## @description Record a managed routing table in the tmpfs tracking file.
+## @param $1 Table ID (numeric)
+## @param $2 Table name (${NFT_TABLE}_<iface>)
+_register_rt_table() {
+    local table_id="$1" table_name="$2"
+
+    echo "${table_id} ${table_name}" >> "$RT_TABLES_TRACK"
+}
+
+## @description Set up routing for a single tunnel interface.
+## @param $1 Interface index (0-based)
+_setup_iface_routing() {
+    local idx="$1"
+    local name device gateway gateway6 mark table up
+
+    eval "name=\$_iface_${idx}_name"
+    eval "device=\$_iface_${idx}_device"
+    eval "gateway=\$_iface_${idx}_gateway"
+    eval "gateway6=\$_iface_${idx}_gateway6"
+    eval "mark=\$_iface_${idx}_mark"
+    eval "table=\$_iface_${idx}_table"
+    eval "up=\$_iface_${idx}_up"
+
+    local table_name="${NFT_TABLE}_$(_sanitize_nft_id "$name")"
+    _register_rt_table "$table" "$table_name"
+
+    # Persistent blackhole fallback (strict enforcement)
+    if [ "$_strict_enforcement" = "1" ]; then
+        ip -4 route replace blackhole default table "$table" metric 9999 2>/dev/null
+        [ "$_ipv6_enabled" = "1" ] && \
+            ip -6 route replace blackhole default table "$table" metric 9999 2>/dev/null
+    fi
+
+    if [ "$up" = "1" ] && [ -n "$device" ]; then
+        if [ -n "$gateway" ]; then
+            # Gateway route: kernel auto-assigns scope global (correct)
+            ip -4 route replace default via "$gateway" dev "$device" \
+                table "$table" metric 10 2>/dev/null
+        else
+            # Device-only route (typical for TUN interfaces without gateway).
+            #
+            # Without an explicit scope, the kernel defaults to "scope link"
+            # (value 253). In the FIB lookup (fib_table_lookup), routes are
+            # filtered by: fi->fib_scope > flp->flowi4_scope → skip.
+            # For forwarded traffic flowi4_scope = RT_SCOPE_UNIVERSE (0),
+            # so a scope-link (253) route is skipped, and the blackhole
+            # (scope global, metric 9999) wins — dropping all traffic.
+            #
+            # Fix: explicitly request scope global (0). If the kernel
+            # rejects it (e.g. non-PTP interface, older kernel), fall back
+            # to the implicit scope link — which still works when there is
+            # no competing blackhole route, or for locally originated traffic.
+            if ! ip -4 route replace default dev "$device" \
+                    scope global table "$table" metric 10 2>/dev/null; then
+                log_msg warn "'$name': scope global rejected for $device, falling back to scope link"
+                ip -4 route replace default dev "$device" \
+                    table "$table" metric 10 2>/dev/null
+            fi
+        fi
+
+        if [ "$_ipv6_enabled" = "1" ]; then
+            if [ -n "$gateway6" ]; then
+                ip -6 route replace default via "$gateway6" dev "$device" \
+                    table "$table" metric 10 2>/dev/null
+            else
+                # Same scope global fix with fallback for IPv6
+                if ! ip -6 route replace default dev "$device" \
+                        scope global table "$table" metric 10 2>/dev/null; then
+                    log_msg warn "'$name': IPv6 scope global rejected for $device, falling back"
+                    ip -6 route replace default dev "$device" \
+                        table "$table" metric 10 2>/dev/null
+                fi
+            fi
+        fi
+    fi
+
+    local priority=$((_rule_priority + 1 + idx))
+    ip -4 rule add fwmark "${mark}/${_mark_mask}" \
+        lookup "$table" priority "$priority" 2>/dev/null
+    [ "$_ipv6_enabled" = "1" ] && \
+        ip -6 rule add fwmark "${mark}/${_mark_mask}" \
+            lookup "$table" priority "$priority" 2>/dev/null
+
+    log_msg info "Route: $name table=$table mark=$mark prio=$priority up=$up"
+    return 0
+}
+
+## @description Set up routing for all tunnel interfaces.
+##   Truncates the tmpfs tracking file first so it only contains
+##   entries from the current session.
+_setup_all_routing() {
+    : > "$RT_TABLES_TRACK"
+
+    local i=0
+    while [ "$i" -lt "$_iface_count" ]; do
+        _setup_iface_routing "$i"
+        i=$((i + 1))
+    done
+}
+
+# ================================================================
+#  Section 8: Cleanup (Zero Residual Guarantee)
+# ================================================================
+
+## @description Remove the nftables table and tmpfs nft file.
+_cleanup_nft() {
+    nft delete table inet "$NFT_TABLE" 2>/dev/null
+    rm -f "$NFT_FILE"
+}
+
+## @description Remove all ip rules and flush routing tables managed by pbr-tun.
+_cleanup_routing() {
+    local table_id table_name
+
+    [ -s "$RT_TABLES_TRACK" ] || return 0
+
+    while IFS=' ' read -r table_id table_name; do
+        [ -n "$table_id" ] || continue
+
+        while ip -4 rule del lookup "$table_id" 2>/dev/null; do :; done
+        while ip -6 rule del lookup "$table_id" 2>/dev/null; do :; done
+
+        ip -4 route flush table "$table_id" 2>/dev/null
+        ip -6 route flush table "$table_id" 2>/dev/null
+    done < "$RT_TABLES_TRACK"
+}
+
+## @description Remove the tmpfs routing table tracking file.
+_cleanup_rt_tables() {
+    rm -f "$RT_TABLES_TRACK"
+}
+
+## @description Remove the priority state file.
+_cleanup_rules() {
+    # Remove global rules (suppress_prefixlength) targeted by priority
+    if [ -f "$PRIO_STATE_FILE" ]; then
+        local stored_prio
+        stored_prio=$(cat "$PRIO_STATE_FILE")
+        while ip -4 rule del suppress_prefixlength 0 lookup main priority "$stored_prio" 2>/dev/null; do :; done
+        while ip -6 rule del suppress_prefixlength 0 lookup main priority "$stored_prio" 2>/dev/null; do :; done
+        rm -f "$PRIO_STATE_FILE" 
+    fi
+}
+
+## @description Remove runtime state and lock files.
+_cleanup_state() {
+    rm -f "$ACTIVE_STATE" "$NFT_FILE" "$LOCK_FILE" "$MANAGED_IFACES"
+}
+
+## @description Full cleanup: nft rules, ip rules, routing tables, tracking file, state.
+_cleanup_all() {
+    _load_globals 2>/dev/null || true
+    
+    _cleanup_nft
+    _cleanup_routing
+    _cleanup_rt_tables
+    _cleanup_rules
+    _cleanup_state
+}
+
+# ================================================================
+#  Section 9: Commit-Confirm-Revert Engine
+# ================================================================
+
+## @description Internal: perform the actual config revert operation.
+##   May run in a background subshell spawned by commit().
+_do_revert() {
+    if [ ! -f "$BACKUP_CONF" ]; then
+        log_msg err "No backup config found, cannot revert"
+        return 1
+    fi
+
+    cp "$BACKUP_CONF" "/etc/config/${PKG_NAME}"
+    rm -f "$ROLLBACK_FLAG" "$REVERT_PID_FILE"
+
+    log_msg warn "Configuration reverted to last confirmed backup"
+    /etc/init.d/${PKG_NAME} restart
+}
+
+## @description Apply config with an automatic revert safety timer.
+## @param $1 Optional timeout in seconds (default: revert_delay)
+commit() {
+    _try_lock || return 0
+    _load_globals
+
+    local timeout="${1:-$_revert_delay}"
+
+    case "$timeout" in
+        ''|*[!0-9]*) timeout="$_revert_delay" ;;
+    esac
+
+    if [ "$timeout" -eq 0 ] 2>/dev/null; then
+        log_msg info "Revert delay is 0; applying without safety timer"
+        _start_or_reload
+        _unlock
+        return 0
+    fi
+
+    if [ ! -f "$BACKUP_CONF" ]; then
+        log_msg err "No known-good backup; start or reload the service first"
+        _unlock
+        return 1
+    fi
+
+    _cancel_revert_timer
+    echo "$(date +%s) $timeout" > "$ROLLBACK_FLAG"
+
+    _start_or_reload
+
+    (
+        _sleep_pid=""
+        trap 'kill "$_sleep_pid" 2>/dev/null; exit 0' TERM
+        sleep "$timeout" &
+        _sleep_pid=$!
+        wait "$_sleep_pid" || exit 0
+        _do_revert
+    ) &
+    echo "$!" > "$REVERT_PID_FILE"
+
+    log_msg warn "Config applied; confirm within ${timeout}s or it auto-reverts"
+    log_msg warn "Run: /etc/init.d/${PKG_NAME} confirm"
+    _unlock
+}
+
+## @description Confirm the current configuration and cancel the revert timer.
+confirm() {
+    _try_lock || return 0
+
+    if [ ! -f "$ROLLBACK_FLAG" ]; then
+        echo "Nothing to confirm -- no pending commit."
+        _unlock
+        return 0
+    fi
+
+    _cancel_revert_timer
+    mkdir -p "$BACKUP_DIR"
+    cp "/etc/config/${PKG_NAME}" "$BACKUP_CONF"
+    rm -f "$ROLLBACK_FLAG"
+
+    log_msg info "Configuration confirmed and backed up"
+    echo "Configuration confirmed."
+    _unlock
+}
+
+## @description Manually revert to last confirmed configuration.
+revert() {
+    _try_lock || return 0
+    _cancel_revert_timer
+
+    if [ ! -f "$BACKUP_CONF" ]; then
+        log_msg err "No backup config found, cannot revert"
+        _unlock
+        return 1
+    fi
+
+    cp "$BACKUP_CONF" "/etc/config/${PKG_NAME}"
+    rm -f "$ROLLBACK_FLAG" "$REVERT_PID_FILE"
+    log_msg warn "Configuration reverted to last confirmed backup (manual)"
+    _unlock
+
+    /etc/init.d/${PKG_NAME} restart
+}
+
+## @description Check the persistent rollback flag and revert if needed.
+##   Called during start_service to handle reboots during confirmation window.
+## @return 0 if no revert needed, 1 after revert (globals reloaded).
+_check_rollback() {
+    [ -f "$ROLLBACK_FLAG" ] || return 0
+
+    log_msg warn "Rollback flag detected -- reverting to confirmed config"
+
+    if [ -f "$BACKUP_CONF" ]; then
+        cp "$BACKUP_CONF" "/etc/config/${PKG_NAME}"
+        rm -f "$ROLLBACK_FLAG" "$REVERT_PID_FILE"
+        log_msg warn "Configuration reverted on boot"
+        config_load "$PKG_NAME"
+        return 1
+    else
+        log_msg err "Rollback flag present but no backup found; clearing flag"
+        rm -f "$ROLLBACK_FLAG"
+        return 0
+    fi
+}
+
+# ================================================================
+#  Section 10: Procd Service Lifecycle
+# ================================================================
+
+## @description Shared config-apply pipeline for start_service and reload_service.
+## @return 0 on success, 1 on failure (caller is responsible for cleanup).
+_apply_config() {
+    _check_binaries || return 1
+    _collect_policies
+
+    if [ "$_policy_count" -eq 0 ]; then
+        log_msg warn "No enabled policies found"
+    fi
+
+    _discover_interfaces || return 1
+    _resolve_all_interfaces
+    _setup_all_routing
+    _setup_global_rules
+    _generate_nft_file
+
+    if _validate_nft; then
+        _load_nft || return 1
+    else
+        return 1
+    fi
+
+    echo "$_iface_list" > "$MANAGED_IFACES"
+
+    # Auto-save known-good config unless in commit confirmation window
+    if [ ! -f "$ROLLBACK_FLAG" ]; then
+        mkdir -p "$BACKUP_DIR"
+        cp "/etc/config/${PKG_NAME}" "$BACKUP_CONF"
+    fi
+    return 0
+}
+
+## @description Set up global routing rules (e.g. suppress_prefixlength).
+_setup_global_rules() {
+    local prio="$_rule_priority"
+
+    # suppress_prefixlength 0:
+    # Look up main table first. If a specific route (prefix > 0) is found, use it.
+    # If only default (prefix 0) is found, ignore it and fall through to PBR.
+    
+    # Check if priority slot is already in use by another application
+    if ip rule show | grep -q "^${prio}:"; then
+        log_msg warn "Global rule priority ${prio} is already in use; potential conflict"
+    fi
+
+    ip -4 rule add lookup main suppress_prefixlength 0 priority "$prio" 2>/dev/null
+    [ "$_ipv6_enabled" = "1" ] && \
+        ip -6 rule add lookup main suppress_prefixlength 0 priority "$prio" 2>/dev/null
+    
+    echo "$prio" > "$PRIO_STATE_FILE"
+    log_msg info "Global: Added suppress_prefixlength 0 rule (priority $prio)"
+}
+
+## @description Reload if active, otherwise start. Caller holds lock.
+_start_or_reload() {
+    if [ -f "$ACTIVE_STATE" ]; then
+        _do_reload
+    else
+        start_service
+    fi
+}
+
+## @description Load runtime state (read-only) for status and diagnostics.
+_load_runtime_state() {
+    _load_globals
+    _collect_policies
+    _discover_interfaces 2>/dev/null
+    _resolve_all_interfaces
+}
+
+## @description Start the pbr-tun service.
+start_service() {
+    _cleanup_all
+    _load_globals
+
+    if [ "$_enabled" != "1" ]; then
+        log_msg info "Service disabled (enabled=0)"
+        return 0
+    fi
+
+    # Check boot-time rollback flag
+    _check_rollback || true
+    _load_globals
+
+    if [ "$_enabled" != "1" ]; then
+        log_msg info "Service disabled after config revert"
+        return 0
+    fi
+
+    if ! _apply_config; then
+        _cleanup_all
+        return 1
+    fi
+
+    date '+%Y-%m-%d %H:%M:%S' > "$ACTIVE_STATE"
+    log_msg info "Started: ${_iface_count} interfaces, ${_policy_count} policies"
+    return 0
+}
+
+## @description Stop the service with zero-residual guarantee.
+stop_service() {
+    _load_globals 2>/dev/null
+    _cancel_revert_timer
+    _cleanup_all
+    log_msg info "Service stopped; all state cleaned"
+    return 0
+}
+
+## @description Internal reload logic shared by reload_service and _start_or_reload.
+## @return 0 on success, 1 on failure.
+_do_reload() {
+    if [ ! -f "$ACTIVE_STATE" ]; then
+        log_msg info "Service not active; skipping reload"
+        return 0
+    fi
+
+    _cleanup_nft
+    _cleanup_routing
+    _cleanup_rt_tables
+    _load_globals
+
+    if [ "$_enabled" != "1" ]; then
+        log_msg info "Service disabled; performing full stop"
+        _cleanup_state
+        return 0
+    fi
+
+    if ! _apply_config; then
+        _cleanup_all
+        return 1
+    fi
+
+    log_msg info "Reloaded: ${_iface_count} interfaces, ${_policy_count} policies"
+    return 0
+}
+
+## @description Reload config without full teardown; procd-managed.
+reload_service() {
+    _do_reload
+}
+
+## @description Check whether the service is currently active (called by procd's
+##   built-in "status" command).  Since pbr-tun has no long-running daemon,
+##   presence of the runtime state file is used as the indicator.
+## @return 0 if running, 1 if not running.
+service_running() {
+    [ -f "$ACTIVE_STATE" ]
+}
+
+## @description Register procd reload triggers for config and firewall changes.
+service_triggers() {
+    procd_add_reload_trigger "$PKG_NAME"
+    procd_add_reload_trigger "firewall"
+}
+
+## @description Display detailed service status: interfaces, policies, pending commit.
+## @return 0
+status_service() {
+    local device flag_data gateway i name now p_iface p_name p_src
+    local remaining scope started_at status_str table timeout ts up
+
+    if [ ! -f "$ACTIVE_STATE" ]; then
+        echo "Status:  INACTIVE"
+        return 0
+    fi
+
+    started_at=$(cat "$ACTIVE_STATE")
+    echo "Status:  ACTIVE"
+    echo "Since:   ${started_at}"
+
+    _load_runtime_state
+
+    echo "Enforce: $([ "$_strict_enforcement" = "1" ] && echo strict || echo off)"
+    echo "IPv6:    $([ "$_ipv6_enabled" = "1" ] && echo yes || echo no)"
+    echo ""
+
+    echo "Interfaces (${_iface_count}):"
+    i=0
+    while [ "$i" -lt "$_iface_count" ]; do
+        eval "name=\$_iface_${i}_name"
+        eval "device=\$_iface_${i}_device"
+        eval "gateway=\$_iface_${i}_gateway"
+        eval "table=\$_iface_${i}_table"
+        eval "up=\$_iface_${i}_up"
+
+        [ "$up" = "1" ] && status_str="UP" || status_str="DOWN"
+
+        printf "  %-16s %-8s %-16s table %-4s %s\n" \
+            "$name" "${device:-n/a}" "${gateway:-n/a}" "$table" "$status_str"
+        i=$((i + 1))
+    done
+    echo ""
+
+    echo "Policies (${_policy_count}):"
+    i=0
+    while [ "$i" -lt "$_policy_count" ]; do
+        eval "p_name=\$_policy_${i}_name"
+        eval "p_iface=\$_policy_${i}_interface"
+        eval "p_src=\$_policy_${i}_src_addr"
+
+        case "$p_src" in
+            "")       scope="all" ;;
+            "local")  scope="local" ;;
+            "!local") scope="lan" ;;
+            "!"*)     scope="all" ;;
+            *)        scope="lan" ;;
+        esac
+
+        printf "  %2d. %-30s -> %-16s [%s]\n" \
+            "$((i + 1))" "$p_name" "$p_iface" "$scope"
+        i=$((i + 1))
+    done
+
+    if [ -f "$ROLLBACK_FLAG" ]; then
+        echo ""
+        flag_data=$(cat "$ROLLBACK_FLAG")
+        ts=$(echo "$flag_data" | cut -d' ' -f1)
+        timeout=$(echo "$flag_data" | cut -d' ' -f2)
+        now=$(date +%s)
+        remaining=$((ts + timeout - now))
+        [ "$remaining" -lt 0 ] && remaining=0
+        echo "PENDING COMMIT: auto-revert in ${remaining}s"
+    fi
+}

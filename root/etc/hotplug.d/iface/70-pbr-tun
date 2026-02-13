@@ -1,0 +1,35 @@
+#!/bin/sh
+# /etc/hotplug.d/iface/70-pbr-tun
+# Hotplug handler for pbr-tun: reloads policy routing on interface events.
+# Uses noclobber flag file for debounce -- only the first event triggers reload.
+
+[ -f /var/run/pbr-tun.state ] || exit 0
+
+case "$ACTION" in
+	ifup|ifdown) ;;
+	*) exit 0 ;;
+esac
+
+# Skip unmanaged interfaces
+MANAGED_IFACES="/var/run/pbr-tun.ifaces"
+if [ -f "$MANAGED_IFACES" ]; then
+	case " $(cat "$MANAGED_IFACES") " in
+		*" $INTERFACE "*) ;;
+		*) exit 0 ;;
+	esac
+fi
+
+DEBOUNCE_FLAG="/var/run/pbr-tun.hotplug.pending"
+DEBOUNCE_SECONDS=2
+
+# Atomic test-and-create via noclobber; losers exit (merged into winner's reload)
+if ( set -C; echo "$$" > "$DEBOUNCE_FLAG" ) 2>/dev/null; then
+	logger -t pbr-tun -p info \
+		"Hotplug: $ACTION on $INTERFACE ($DEVICE); debouncing ${DEBOUNCE_SECONDS}s"
+	sleep "$DEBOUNCE_SECONDS"
+	rm -f "$DEBOUNCE_FLAG"
+	/etc/init.d/pbr-tun reload
+else
+	logger -t pbr-tun -p debug \
+		"Hotplug: $ACTION on $INTERFACE ($DEVICE); merged into pending reload"
+fi

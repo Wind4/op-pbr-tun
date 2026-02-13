@@ -1,0 +1,41 @@
+# Build artifacts
+build/
+staging/
+*.ipk
+*.tar.gz
+
+# Editor files
+*.swp
+*.swo
+*.swn
+*~
+.*.sw?
+
+# IDE files
+.vscode/
+.idea/
+*.iml
+
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Temporary files
+*.tmp
+*.bak
+*.orig
+*.rej
+*.log
+
+# Package build files
+*.o
+*.a
+*.so
+*.ko
+
+# OpenWrt specific
+.config.old
+.config
+.tmpconfig*
+tmp/
